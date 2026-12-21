@@ -58,7 +58,7 @@ Everything else — HTTP, TLS, file writes, subprocess execution — uses the st
 | [`cmd/osctrld/ui.go`](./cmd/osctrld/ui.go) | Terminal spinner for the interactive one-shot commands |
 | [`service/`](./service/) | Sample YAML config, systemd unit, launchd plist |
 | [`tests/`](./tests/) | Config fixtures loaded by `config_test.go` |
-| [`.goreleaser.yml`](./.goreleaser.yml) | Multi-platform build, archives, nfpm packages, Homebrew, Chocolatey |
+| [`.goreleaser.yml`](./.goreleaser.yml) | Multi-platform build, archives, nfpm packages (signed RPM), Homebrew, Chocolatey; [`.github/packages/`](./.github/packages/) publishes the DEB, RPM and Arch Linux repositories |
 | [`.github/workflows/`](./.github/workflows/) | Lint + test + snapshot on `develop`/`main`, tagged release |
 
 ## Command Surface
