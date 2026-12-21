@@ -94,6 +94,28 @@ Configuration comes from CLI flags, environment variables, or the `osctrld` sect
 
 Download the latest release from the [Releases](https://github.com/jmpsec/osctrld/releases) page.
 
+### 📦 Linux packages
+
+Signed repositories at [packages.osctrl.net/osctrld](https://packages.osctrl.net/osctrld/), for amd64 and arm64.
+
+Debian 12+ and Ubuntu 22.04+:
+
+```shell
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL -o /etc/apt/keyrings/osctrld.gpg https://packages.osctrl.net/osctrld/osctrld.gpg
+sudo curl -fsSL -o /etc/apt/sources.list.d/osctrld.sources https://packages.osctrl.net/osctrld/osctrld.sources
+sudo apt-get update && sudo apt-get install osctrld
+```
+
+RHEL, Rocky Linux and AlmaLinux 8+, and Fedora:
+
+```shell
+sudo curl -fsSL -o /etc/yum.repos.d/osctrld.repo https://packages.osctrl.net/osctrld/rpm/osctrld.repo
+sudo dnf install osctrld
+```
+
+Arch Linux: see [packages.osctrl.net/osctrld/arch](https://packages.osctrl.net/osctrld/arch/) for the key fingerprint and `pacman.conf` entry.
+
 ### 🛠️ Build from source
 
 ```shell
@@ -504,7 +526,7 @@ systemctl enable osctrld
 systemctl start osctrld
 ```
 
-Edit `/etc/osctrld/osctrld.yaml` with the correct osctrl URL, environment and secret (and the osquery paths, only if they differ from the OS defaults) before starting the service in production. The deb, rpm and apk packages install the binary, unit and configuration to these same paths.
+Edit `/etc/osctrld/osctrld.yaml` with the correct osctrl URL, environment and secret (and the osquery paths, only if they differ from the OS defaults) before starting the service in production. The deb, rpm, Arch Linux and apk packages install the binary, unit and configuration to these same paths.
 
 The service runs as root: it writes the osquery flagfile, certificate and extensions, and restarts osqueryd when they change. Keep the configuration file `0600`, since it holds the osctrl secret.
 

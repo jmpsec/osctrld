@@ -8,23 +8,98 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GOLANG_VERSION: 1.27.3
+
 jobs:
-  goreleaser:
-    runs-on: windows-latest
+  # Install the DEB, RPM and Arch Linux packages in clean containers before
+  # anything is published.
+  packages:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: ">=1.27.3"
+          go-version: ${{ env.GOLANG_VERSION }}
           cache: true
 
+      - name: Build snapshot packages
+        uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
+        with:
+          distribution: goreleaser
+          version: latest
+          args: release --snapshot --clean --skip=publish,validate,chocolatey,homebrew
+
+      - name: Install test
+        run: |
+          set -euo pipefail
+          deb=$(ls dist/*_linux_amd64.deb)
+          rpm=$(ls dist/*_linux_amd64.rpm)
+          pkg=$(ls dist/*_linux_amd64.pkg.tar.zst)
+          run() { docker run --rm -v "${PWD}/dist:/dist:ro" "$1" sh -euc "$2"; }
+          for image in debian:12 ubuntu:24.04; do
+            run "${image}" "apt-get install -y -qq /${deb} >/dev/null && osctrld --version && test -f /lib/systemd/system/osctrld.service && test \$(stat -c %a /etc/osctrld/osctrld.yaml) = 600"
+          done
+          # EL8's rpm is the oldest the RPM packages support.
+          for image in almalinux:8 almalinux:9; do
+            run "${image}" "rpm -i --nosignature /${rpm} && osctrld --version && test \$(stat -c %a /etc/osctrld/osctrld.yaml) = 600"
+          done
+          run archlinux:latest "pacman -U --noconfirm /${pkg} >/dev/null && osctrld --version && test -f /usr/lib/systemd/system/osctrld.service && test \$(stat -c %a /etc/osctrld/osctrld.yaml) = 600"
+
+  release:
+    needs: packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Ensure release tag is on main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          tag_commit="$(git rev-list -n 1 "refs/tags/${GITHUB_REF_NAME}")"
+          if ! git merge-base --is-ancestor "${tag_commit}" origin/main; then
+            echo "::error::Release tags must point to commits already merged to main"
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GOLANG_VERSION }}
+          cache: true
+
+      # GoReleaser signs the RPM packages with RPM_GPG_KEY_FILE.
+      - name: Write the RPM signing key
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RPM_GPG_PRIVATE_KEY}" ]; then
+            echo "::warning::RPM_GPG_PRIVATE_KEY is not set: the RPM packages are unsigned and the rpm job will refuse them"
+            exit 0
+          fi
+          key_file="${RUNNER_TEMP}/rpm-signing-key.asc"
+          (umask 077 && printf '%s\n' "${RPM_GPG_PRIVATE_KEY}" >"${key_file}")
+          echo "RPM_GPG_KEY_FILE=${key_file}" >> "${GITHUB_ENV}"
+
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v4
+        uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
         with:
           distribution: goreleaser
           version: latest
@@ -33,3 +108,229 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+
+      - name: Remove the RPM signing key
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/rpm-signing-key.asc"
+
+  # Add the release's DEB packages to packages.osctrl.net/osctrld: signed
+  # index to jmpsec/packages.osctrl.net; the packages stay release assets.
+  apt:
+    needs: release
+    if: github.repository == 'jmpsec/osctrld'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Checkout the package repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jmpsec/packages.osctrl.net
+          ssh-key: ${{ secrets.APT_REPO_DEPLOY_KEY }}
+          path: pkg-repo
+
+      - name: Download the release's DEB packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir debs --pattern '*.deb'
+
+      - name: Build and sign the index
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          command -v apt-ftparchive >/dev/null || sudo apt-get install -y -q apt-utils
+          printf '%s\n' "${APT_GPG_PRIVATE_KEY}" | gpg --batch --import
+          .github/packages/apt.sh debs pkg-repo/web "${GITHUB_REF_NAME}"
+
+      - name: Publish the index
+        run: |
+          set -euo pipefail
+          cd pkg-repo
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "osctrld ${GITHUB_REF_NAME}"
+          # osctrl's release and the pacman and rpm jobs push to the same repository.
+          git pull -q --rebase
+          git push -q
+
+      - name: Verify the live repository
+        run: |
+          set -euo pipefail
+          url=https://packages.osctrl.net/osctrld
+          for _ in $(seq 60); do
+            if curl -fsS "${url}/dists/stable/InRelease" | cmp -s - pkg-repo/web/osctrld/dists/stable/InRelease; then
+              break
+            fi
+            sleep 10
+          done
+          curl -fsS "${url}/dists/stable/InRelease" | cmp - pkg-repo/web/osctrld/dists/stable/InRelease
+          docker run --rm -e version="${GITHUB_REF_NAME#v}" -e url="${url}" debian:12 bash -euo pipefail -c '
+            apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
+            install -d -m 0755 /etc/apt/keyrings
+            curl -fsSL -o /etc/apt/keyrings/osctrld.gpg "${url}/osctrld.gpg"
+            curl -fsSL -o /etc/apt/sources.list.d/osctrld.sources "${url}/osctrld.sources"
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq osctrld >/dev/null
+            test "$(dpkg-query -W -f "\${Version}" osctrld)" = "${version}"
+            osctrld --version
+          '
+
+  # Rebuild the pacman repository at packages.osctrl.net/osctrld/arch from the
+  # release's Arch Linux packages. A pacman repository offers one version, so
+  # only the latest release is published.
+  pacman:
+    needs: release
+    if: github.repository == 'jmpsec/osctrld'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Is this the latest release?
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest=$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName -q .tagName)
+          if [ "${latest}" = "${GITHUB_REF_NAME}" ]; then
+            echo "publish=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::${GITHUB_REF_NAME} is not the latest release (${latest}): the pacman repository keeps ${latest}"
+          fi
+
+      - name: Checkout
+        if: steps.latest.outputs.publish
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Checkout the package repository
+        if: steps.latest.outputs.publish
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jmpsec/packages.osctrl.net
+          ssh-key: ${{ secrets.APT_REPO_DEPLOY_KEY }}
+          path: pkg-repo
+
+      - name: Download the release's Arch Linux packages
+        if: steps.latest.outputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir pkgs --pattern '*.pkg.tar.zst'
+
+      - name: Build and sign the database
+        if: steps.latest.outputs.publish
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          docker run --rm -e APT_GPG_PRIVATE_KEY -e OWNER="$(id -u):$(id -g)" -v "${PWD}:/w" -w /w archlinux:latest bash -euo pipefail -c '
+            pacman -Syu --noconfirm --needed gnupg >/dev/null
+            printf "%s\n" "${APT_GPG_PRIVATE_KEY}" | gpg --batch --import
+            .github/packages/pacman.sh pkgs pkg-repo/web
+            chown -R "${OWNER}" pkg-repo/web/osctrld'
+
+      - name: Publish the database
+        if: steps.latest.outputs.publish
+        run: |
+          set -euo pipefail
+          cd pkg-repo
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "osctrld ${GITHUB_REF_NAME} for Arch Linux"
+          git pull -q --rebase
+          git push -q
+
+      - name: Verify the live repository
+        if: steps.latest.outputs.publish
+        run: |
+          set -euo pipefail
+          url=https://packages.osctrl.net/osctrld/arch
+          for _ in $(seq 60); do
+            if curl -fsS "${url}/x86_64/osctrld.db.sig" | cmp -s - pkg-repo/web/osctrld/arch/x86_64/osctrld.db.sig; then
+              break
+            fi
+            sleep 10
+          done
+          curl -fsS "${url}/x86_64/osctrld.db.sig" | cmp - pkg-repo/web/osctrld/arch/x86_64/osctrld.db.sig
+          fingerprint=$(gpg --show-keys --with-colons pkg-repo/web/osctrld/arch/osctrld.asc | awk -F: '/^fpr/ {print $10; exit}')
+          docker run --rm -e version="${GITHUB_REF_NAME#v}-1" -e fingerprint="${fingerprint}" -e url="${url}" archlinux:latest bash -euo pipefail -c '
+            curl -fsSL -o /tmp/osctrld.asc "${url}/osctrld.asc"
+            pacman-key --init >/dev/null
+            pacman-key --add /tmp/osctrld.asc >/dev/null
+            pacman-key --lsign-key "${fingerprint}" >/dev/null
+            printf "[osctrld]\nSigLevel = Required\nServer = %s/\$arch\n" "${url}" >> /etc/pacman.conf
+            pacman -Syu --noconfirm osctrld >/dev/null
+            test "$(pacman -Q osctrld | cut -d" " -f2)" = "${version}"
+            osctrld --version
+          '
+
+  # Add the release's RPM packages, signed by GoReleaser, to the dnf
+  # repository at packages.osctrl.net/osctrld/rpm.
+  rpm:
+    needs: release
+    if: github.repository == 'jmpsec/osctrld'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Checkout the package repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jmpsec/packages.osctrl.net
+          ssh-key: ${{ secrets.APT_REPO_DEPLOY_KEY }}
+          path: pkg-repo
+
+      - name: Download the release's RPM packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir rpms --pattern '*.rpm'
+
+      - name: Build and sign the metadata
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          docker run --rm -e RPM_GPG_PRIVATE_KEY -e TAG="${GITHUB_REF_NAME}" -e OWNER="$(id -u):$(id -g)" -v "${PWD}:/w" -w /w fedora:latest bash -euo pipefail -c '
+            dnf install -y -q createrepo_c gnupg2 >/dev/null
+            printf "%s\n" "${RPM_GPG_PRIVATE_KEY}" | gpg --batch --import
+            .github/packages/rpm.sh rpms pkg-repo/web "${TAG}"
+            chown -R "${OWNER}" pkg-repo/web/osctrld'
+
+      - name: Publish the metadata
+        run: |
+          set -euo pipefail
+          cd pkg-repo
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "osctrld ${GITHUB_REF_NAME} for RPM"
+          git pull -q --rebase
+          git push -q
+
+      - name: Verify the live repository
+        run: |
+          set -euo pipefail
+          url=https://packages.osctrl.net/osctrld/rpm
+          for _ in $(seq 60); do
+            if curl -fsS "${url}/repodata/repomd.xml.asc" | cmp -s - pkg-repo/web/osctrld/rpm/repodata/repomd.xml.asc; then
+              break
+            fi
+            sleep 10
+          done
+          curl -fsS "${url}/repodata/repomd.xml.asc" | cmp - pkg-repo/web/osctrld/rpm/repodata/repomd.xml.asc
+          for image in almalinux:8 almalinux:9; do
+            docker run --rm -e version="${GITHUB_REF_NAME#v}" -e url="${url}" "${image}" bash -euo pipefail -c '
+              curl -fsSL -o /etc/yum.repos.d/osctrld.repo "${url}/osctrld.repo"
+              dnf install -y -q osctrld >/dev/null
+              test "$(rpm -q --qf "%{VERSION}" osctrld)" = "${version}"
+              osctrld --version
+            '
+          done

@@ -107,6 +107,7 @@ nfpms:
       - apk
       - deb
       - rpm
+      - archlinux
     bindir: /usr/bin
     contents:
       - src: service/linux/systemd.service
@@ -117,6 +118,24 @@ nfpms:
         # It holds the osctrl secret
         file_info:
           mode: 0600
+    overrides:
+      # Arch Linux's /lib is a symlink owned by the filesystem package. The
+      # other formats keep /lib: moving a file between /lib and /usr/lib in an
+      # upgrade deletes it on usr-merged Debian (DEP17).
+      archlinux:
+        contents:
+          - src: service/linux/systemd.service
+            dst: /usr/lib/systemd/system/osctrld.service
+          - src: service/osctrld-sample.yaml
+            dst: /etc/osctrld/osctrld.yaml
+            type: config|noreplace
+            file_info:
+              mode: 0600
+    # Signed with the key in RPM_GPG_KEY_FILE when it is set (release.yml);
+    # snapshots are unsigned.
+    rpm:
+      signature:
+        key_file: '{{ index .Env "RPM_GPG_KEY_FILE" }}'
 
 brews:
   - name: osctrld
