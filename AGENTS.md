@@ -4,7 +4,7 @@
 
 This repository builds one binary, `osctrld`: the endpoint daemon for [osctrl](https://osctrl.net). It manages local osquery state — flags, TLS certificate, extensions, and osquery restarts — by talking to an osctrl server.
 
-All Go code lives in a single `package main` under [`cmd/osctrld/`](./cmd/osctrld/). There is no `pkg/` or `internal/` tree, and nothing here is importable as a library. Do not introduce packages without a concrete reason; the whole program is about 1.3k lines of code plus 1k lines of tests.
+All Go code lives in a single `package main` under [`cmd/osctrld/`](./cmd/osctrld/). There is no `pkg/` or `internal/` tree, and nothing here is importable as a library. Do not introduce packages without a concrete reason; the whole program is about 6.8k lines of code plus 10.4k lines of tests.
 
 Source files and their responsibilities:
 
@@ -15,8 +15,13 @@ Source files and their responsibilities:
 - `http-utils.go`: `SendRequest` and TLS client construction
 - `utils.go`: URL generation, SemVer comparison, path joining
 - `service.go`: daemon loop, jitter, signals, change detection
-- `extensions.go`: extension manifest retrieval and deployment
-- `osquery.go`: platform-specific osquery restart
+- `extensions.go`: extension manifest retrieval, verified download and deployment
+- `flagsguard.go`, `extguard.go`: check after a restart, rollback and state files for flags and extensions
+- `osquery.go`, `osquery_windows.go`: platform-specific osquery restart, stop, start and enable
+- `install.go`, `packages.go`, `privileges.go`: `install` and `uninstall`, osquery packages, root/Administrator gate
+- `upgrade*.go`: osquery upgrades and their rollback
+- `health.go`, `statusreport.go`: osqueryd watcher and status reports
+- `owner_*.go`: file ownership and Windows ACLs
 - `version.go`: the `OsctrldVersion` constant
 
 Supporting material: [`service/`](./service/) holds the sample YAML config, systemd unit, and launchd plist; [`tests/`](./tests/) holds configuration fixtures; [`.goreleaser.yml`](./.goreleaser.yml) and [`.github/workflows/`](./.github/workflows/) drive CI and releases.
@@ -44,7 +49,7 @@ Reproduce CI locally before opening a pull request:
 go test ./cmd/osctrld/ -race -coverprofile=coverage.out -v && go tool cover -func=coverage.out && golangci-lint run ./...
 ```
 
-CI pins `golangci-lint` v2.14.0 and Go `>=1.27.2`. The lint configuration in [`.golangci.yml`](./.golangci.yml) enables `govet`, `errcheck` (including type assertions), `staticcheck`, `unused`, and `ineffassign`.
+CI pins `golangci-lint` v2.14.0 and Go `>=1.27.5`. The lint configuration in [`.golangci.yml`](./.golangci.yml) enables `govet`, `errcheck` (including type assertions), `staticcheck`, `unused`, and `ineffassign`.
 
 To exercise the binary by hand without touching a real endpoint:
 
@@ -69,7 +74,7 @@ Reuse what already exists rather than reimplementing it:
 
 - `SendRequest` for every HTTP call
 - `genericRetrieve` for any new POST-JSON-to-osctrl endpoint
-- `writeContentExists` for every managed file write, so change detection and `--force` semantics stay uniform
+- `writeContentExists` for every flags, certificate and secret write, so change detection and `--force` semantics stay uniform
 - the `gen*URL` helpers in `utils.go` for any new endpoint, and `genFullPath` for path composition
 
 When adding configuration:
@@ -97,7 +102,7 @@ Add regression tests for:
 - Daemon change detection and restart triggering
 - URL generation and version comparison
 
-Platform-specific code (`osqueryRestartCommand`, the install-path tables, script extensions) should be tested through `runtime.GOOS` switches the way `TestOsqueryRestartCommand` already does, rather than skipped.
+Platform-specific code (`osqueryRestartCandidates`, the install-path tables, script extensions) should be tested for every platform by passing the OS name, the way `TestOsqueryRestartCandidates` already does, rather than skipped.
 
 If a touched area has no test coverage, say so explicitly in the final summary.
 
@@ -107,7 +112,7 @@ Keep commits focused and imperative, matching the existing short, direct subject
 
 Pull requests should state the problem, the actual behavioral change, any security or operational impact, and the validation performed (`go test`, `golangci-lint`, `goreleaser --snapshot`, or manual checks against a real osctrl server).
 
-Keep related files in sync within one change: `Configuration`, `defaultConfiguration`, `buildConfigFlags`, `service/osctrld-sample.yaml`, the README configuration and flag tables, and `ARCHITECTURE.md` where behavior is documented. Bump `OsctrldVersion` in [`version.go`](./cmd/osctrld/version.go) for a release — the GoReleaser `-X main.version` ldflag does not set it.
+Keep related files in sync within one change: `Configuration`, `defaultConfiguration`, `buildConfigFlags`, `service/osctrld-sample.yaml`, the README configuration and flag tables, and `ARCHITECTURE.md` where behavior is documented. Bump `OsctrldVersion` in [`version.go`](./cmd/osctrld/version.go) for a release — the GoReleaser ldflags set only `main.buildVersion`, `main.buildCommit` and `main.buildDate`.
 
 Do not mix unrelated refactors with runtime behavior changes.
 
@@ -119,8 +124,8 @@ Constraints to preserve:
 
 - The osctrl enrollment secret is sent in the request body. Never log it, never place it in a URL or query string, and never echo it in an error message
 - `insecure` disables TLS verification entirely. Keep it opt-in, keep it off by default, and do not add code paths that enable it implicitly
-- Managed files are written `0700`; extension binaries are `0755` in a `0755` directory. Do not widen these
-- Extensions are downloaded from URLs supplied by the server manifest, written executable, and loaded by osquery. There is no checksum or signature verification today — do not add anything that widens that trust (arbitrary destination paths, redirects to other hosts, unvalidated `name` values used as filenames)
+- The flags and certificate files are written `0700` and the secret `0600`; extension binaries are `0755` in a `0755` directory. Do not widen these
+- Extensions are downloaded from the configured osctrl server only, never from a URL in the manifest, and checked against the manifest's SHA-256 and size before osquery can load them. There is no signature verification, so osctrl remains the root of trust — do not add anything that widens it (arbitrary destination paths, manifest URLs, redirects to other hosts, unvalidated `name` values used as filenames)
 - `verify` and the daemon execute `osqueryd`, `systemctl`, and `launchctl`. Never interpolate server-supplied or configuration-supplied values into a command
 - Daemon mode forces overwrites inside `syncOnce`. Keep that scoped to the cycle and restored afterwards
 - The daemon must survive server errors. Keep per-step error handling inside `syncOnce` and keep the only exit path the signal handler
