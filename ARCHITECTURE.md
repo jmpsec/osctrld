@@ -4,7 +4,7 @@
 
 `osctrld` is a single Go binary that runs on osquery endpoints and keeps their local osquery state aligned with an [osctrl](https://osctrl.net) environment. It is a *client* of osctrl, not a service: it has no listening socket, no database, and no shared state with other processes.
 
-The entire program is one `package main` under [`cmd/osctrld/`](./cmd/osctrld/) — roughly 1.3k lines of code plus 1k lines of colocated tests. There are no `pkg/` or `internal/` packages, and nothing in this repository is importable as a library.
+The entire program is one `package main` under [`cmd/osctrld/`](./cmd/osctrld/) — roughly 6.8k lines of code plus 10.4k lines of colocated tests. There are no `pkg/` or `internal/` packages, and nothing in this repository is importable as a library.
 
 Dependencies are deliberately few:
 
@@ -23,7 +23,6 @@ Everything else — HTTP, TLS, file writes, subprocess execution — uses the st
                  │ osctrl server (osctrl-tls, /{env}/osctrld-*)  │
                  └──────────────────────────────────────────────┘
                         ▲ POST (secret in JSON body)
-                        │ GET  (extension binaries, URLs from manifest)
                         │
                    ┌────┴─────┐
                    │ osctrld  │  one-shot command, or `service` daemon loop
@@ -31,7 +30,7 @@ Everything else — HTTP, TLS, file writes, subprocess execution — uses the st
         writes ─────────┼───────── reads ──────────── exec
    osquery.flags        │      osquery.secret     systemctl restart osqueryd   (linux)
    osctrl.crt           │      osqueryd -version  launchctl kickstart -k       (darwin)
-   extensions/*         │      process list       restart unsupported          (windows)
+   extensions/*         │      process list       service manager restart      (windows)
                         ▼
                      osqueryd
 ```
@@ -49,8 +48,11 @@ Everything else — HTTP, TLS, file writes, subprocess execution — uses the st
 | [`cmd/osctrld/http-utils.go`](./cmd/osctrld/http-utils.go) | `SendRequest`, TLS client construction, User-Agent |
 | [`cmd/osctrld/utils.go`](./cmd/osctrld/utils.go) | URL generation, SemVer comparison, path joining |
 | [`cmd/osctrld/service.go`](./cmd/osctrld/service.go) | Daemon loop, interval jitter, signal handling, change detection |
-| [`cmd/osctrld/extensions.go`](./cmd/osctrld/extensions.go) | Extension manifest retrieval, download, deployment |
-| [`cmd/osctrld/osquery.go`](./cmd/osctrld/osquery.go) | Platform-specific osquery restart |
+| [`cmd/osctrld/extensions.go`](./cmd/osctrld/extensions.go) | Extension manifest retrieval, verified download, deployment |
+| [`cmd/osctrld/osquery.go`](./cmd/osctrld/osquery.go) | Platform-specific osquery restart, stop, start and enable |
+| [`cmd/osctrld/flagsguard.go`](./cmd/osctrld/flagsguard.go), [`extguard.go`](./cmd/osctrld/extguard.go) | Check after a restart, rollback and state files for flags and extensions; `writeFileAtomic` |
+| [`cmd/osctrld/upgrade.go`](./cmd/osctrld/upgrade.go), [`upgrade_client.go`](./cmd/osctrld/upgrade_client.go), [`upgrade_state.go`](./cmd/osctrld/upgrade_state.go) | osquery upgrades: target request, stash, install, rollback, state |
+| [`cmd/osctrld/health.go`](./cmd/osctrld/health.go), [`statusreport.go`](./cmd/osctrld/statusreport.go) | osqueryd watcher and status reports to osctrl |
 | [`cmd/osctrld/install.go`](./cmd/osctrld/install.go) | `install` and `uninstall`, native enrollment flow |
 | [`cmd/osctrld/packages.go`](./cmd/osctrld/packages.go) | osquery package URLs, verified download, platform installers |
 | [`cmd/osctrld/privileges.go`](./cmd/osctrld/privileges.go) | Root and Administrator gate |
@@ -72,7 +74,7 @@ All commands except `default-config` are wrapped by `cliWrapper`, which loads an
 | `flags` | `POST /{env}/osctrld-flags` | `osqueryFlagFile` | — |
 | `cert` | `POST /{env}/osctrld-cert` | `osqueryCertFile` | — |
 | `verify` | `POST /{env}/osctrld-verify` | none | Compares local secret/flags/cert, checks install paths, runs `osqueryd -version`, checks osqueryd is running; exits non-zero if any check fails |
-| `service` | flags + cert + extensions, on an interval | flags, cert, extension binaries | Restarts osquery when any managed artifact changes |
+| `service` | flags, cert, extensions, osquery upgrade target and status report, on an interval; package download for an upgrade | flags, cert, extension binaries, autoload file, state files, upgrade stash | Restarts osquery when a managed artifact changes, checks it stays up and rolls back; upgrades osquery |
 | `install` | `POST /{env}/osctrld-verify` + package download | secret, flags, cert | Requires root/Administrator. Installs osquery when missing or outdated, then stops, configures, starts and enables the service. Refuses a secret directory non-admins can write; a write failure after the stop restores the previous files and starts osquery |
 | `uninstall` | none | deletes secret, flags, cert | Requires root/Administrator. Stops the service. Does not remove the osquery package |
 | `check-config` | none | none | Validation happens in the wrapper; the action only prints `configuration is valid` |
@@ -112,7 +114,7 @@ YAML and JSON are both accepted; viper selects the parser from the file extensio
 | `osquery` path | `/private/var/osquery/` | `/etc/osquery/` | `C:\Program Files\osquery\` |
 | script extension | `.sh` | `.sh` | `.ps1` |
 | osquery install markers | `io.osquery.agent.plist`, `/opt/osquery/lib/osquery.app/Contents/MacOS/osqueryd` | `osqueryd.service`, `/opt/osquery/bin/osqueryd` | `manage-osqueryd.ps1`, `osqueryd.exe` |
-| restart | `launchctl kickstart -k system/io.osquery.agent` | `systemctl restart osqueryd` | unsupported |
+| restart | `launchctl kickstart -k system/io.osquery.agent` | `systemctl restart osqueryd`, else `service` or `/etc/init.d` | stop and start through the service manager |
 
 `osqueryFlagFile`, `osquerySecretFile`, `osqueryCertFile`, `enrollScript`, `removeScript`, and `extensionsDir` are all derived from the `osquery` path when not set explicitly.
 
@@ -122,32 +124,37 @@ Every management request is a `POST` with a JSON body to a URL built as `{baseur
 
 | Endpoint | Request body | Response |
 | --- | --- | --- |
-| `/{env}/osctrld-flags` | `{secret, secretFile, certFile}` | osquery flags, as text |
+| `/{env}/osctrld-flags` | `{secret, secretFile, certFile, uuid, apply}` | osquery flags, as text |
 | `/{env}/osctrld-cert` | `{secret}` | PEM certificate, as text |
-| `/{env}/osctrld-verify` | `{secret, secretFile, certFile}` | `{flags, certificate, osquery_version}` |
-| `/{env}/osctrld-extensions` | `{secret}` | `[{name, url}, …]` — not served by osctrl yet; a `404` is treated as an empty manifest |
+| `/{env}/osctrld-verify` | `{secret, secretFile, certFile}` | `{flags, certificate, osquery_version, osquery_sha256}` |
+| `/{env}/osctrld-extensions` | `{secret, uuid, platform, arch, status}` | `[{name, sha256, size, url}, …]`; `url` is never used, and a `404` is treated as an empty manifest |
+| `/{env}/osctrld-extension` | `{secret, sha256}` | one extension binary |
+| `/{env}/osctrld-status` | `{secret, uuid, osquery_running, down_since, flags, extensions, upgrade}` | only the status code is used; `404` or `405` means osctrl does not serve it |
+| `/{env}/osctrld-osquery` | `{secret, uuid, platform, arch, format, installed_version}` | `{reason, source, request_id, target, previous, reported_version}`; `404` or `405` means osctrl does not serve it |
 | `/{env}/{enroll\|remove}/{GOOS}/osctrld-script` | `{secret}` | shell or PowerShell script, as text |
+
+`uuid`, `apply`, `status`, `down_since` and `upgrade` are omitted when there is nothing to send. osctrl v0.7.2 has a route for every endpoint above.
 
 Note that `secretFile` and `certFile` are sent as *local paths*: the server templates them into the flags content it returns, which is why changing those paths changes the flags the server generates.
 
-Extension binaries are fetched with a plain `GET` against the URL the manifest supplies.
+Extension binaries come from the configured osctrl server only: the download URL is built from `baseurl` and `environment`, never from the manifest. osquery packages are the one plain `GET`, against the osquery package server (or the `--osquery-package` override of `install`), and carry no secret.
 
 Any non-`200` response is turned into an error carrying the status code and the first 512 bytes of the body. `SendRequest` refuses a body over 8 MiB instead of reading it into memory. Response bodies are trimmed of surrounding whitespace before comparison or writing.
 
 ### Transport
 
-`SendRequest` builds a fresh `http.Client` per call. For `https` URLs it loads the system certificate pool and sets `InsecureSkipVerify` when `insecure` is enabled. There is no client certificate. The proxy comes from `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, and every request has a 10-minute timeout, body included. Every request carries `User-Agent: osctrld-http-client/{version}`.
+`SendRequest` builds a fresh `http.Client` per call. For `https` URLs it loads the system certificate pool and sets `InsecureSkipVerify` when `insecure` is enabled. There is no client certificate. The proxy comes from `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, and every request has a 10-minute timeout, body included (15 seconds for a status report). Redirects never go from https to http, and requests that carry the secret only follow redirects within the same origin, or from http to https on the same host. Every request carries `User-Agent: osctrld-http-client/{version}`.
 
 ## File Management
 
-`writeContentExists` is the single write path for flags, certificates, and extensions:
+`writeContentExists` is the single write path for the flags, certificate and secret files:
 
 - File missing → write it, report `changed`.
 - File present with identical (trimmed) content → no write, report unchanged.
 - File present with different content and `force` unset → error telling the operator to pass `--force`.
 - File present with different content and `force` set → overwrite, report `changed`.
 
-Every write goes through `writeFileAtomic`: a temp file with a random name in the same directory gets the mode first (through the handle, so umask does not matter), then the content, is fsynced and renamed over the target, and the directory is fsynced on Linux and macOS. A crash or failed write leaves the previous file. A symlink at the target is never compared or written through: it counts as different content and, with `force`, is replaced by a regular file; any other non-regular target (a directory, a device) is refused. The file ends at exactly the caller's mode — `0700` for flags and certificate, `0600` for the secret — whether it was created, replaced or left alone, and a replaced file keeps its POSIX owner — except the secret, which stays owned by the user osctrld runs as, so a user who pre-created it cannot read it. The extensions directory is created with `0755` and each downloaded extension is `chmod 0755` after a successful write. Extension downloads, the autoload file and the upgrade stash use their own temp-and-rename writers, fsynced the same way.
+Every write goes through `writeFileAtomic`: a temp file with a random name in the same directory gets the mode first (through the handle, so umask does not matter), then the content, is fsynced and renamed over the target, and the directory is fsynced on Linux and macOS. A crash or failed write leaves the previous file. A symlink at the target is never compared or written through: it counts as different content and, with `force`, is replaced by a regular file; any other non-regular target (a directory, a device) is refused. The file ends at exactly the caller's mode — `0700` for flags and certificate, `0600` for the secret — whether it was created, replaced or left alone, and a replaced file keeps its POSIX owner — except the secret, which stays owned by the user osctrld runs as, so a user who pre-created it cannot read it. The extensions directory is kept at `0755`, and each extension is streamed to a temp file in it, checked against the size and SHA-256 in the manifest, handed to the administrator and set to `0755` before the rename. Extension downloads, the autoload file and the upgrade stash use their own temp-and-rename writers, fsynced the same way.
 
 ### Windows ACL classes
 
@@ -168,12 +175,17 @@ The `changed` return value is what drives the osquery restart in daemon mode.
 
 ## Service Loop
 
-`serviceNode` performs one `syncOnce` immediately, then loops:
+`serviceNode` performs one `syncOnce` immediately, then again every `interval` minutes ± 10% jitter, until `SIGINT`/`SIGTERM` via `signal.NotifyContext`. Between syncs, on the same goroutine, a watcher polls osqueryd and reports a change of state; it never restarts osquery.
 
-1. Wait `interval` minutes ± 10% jitter, or return on `SIGINT`/`SIGTERM` via `signal.NotifyContext`.
-2. `syncOnce` sets `force = true` for the duration of the cycle — the daemon always overwrites drifted files regardless of the configured `force` value — and restores the original afterwards.
-3. Sync flags, then certificate, then extensions. Each step logs and swallows its own error so one failure does not abort the cycle.
-4. If any of the three reported a change, call `restartOsquery`.
+`syncOnce` sets `force = true` for the duration of the cycle — the daemon always overwrites drifted files regardless of the configured `force` value — and restores the original afterwards. Its steps, in order:
+
+1. Finish or roll back an interrupted osquery upgrade, re-check the Windows service settings, and resume an interrupted flags check.
+2. Sync flags, then certificate. If either changed, call `restartOsquery`; if the flags changed, check that osqueryd stays up and roll them back if it does not.
+3. Sync extensions, with their own restart, check and rollback, so a bad extension never rolls back good flags.
+4. Attempt at most one osquery upgrade, only when nothing else changed and osqueryd runs.
+5. Report the status to osctrl.
+
+Each step logs and swallows its own error so one failure does not abort the cycle. The [README](./README.md) describes the rollback, extension and upgrade rules in detail.
 
 Jitter exists to spread load when many endpoints share a sync interval. Errors never terminate the loop; only a signal does.
 
@@ -181,27 +193,26 @@ Jitter exists to spread load when many endpoints share a sync interval. Errors n
 
 - `make build` / `make static` produce `bin/osctrld` for the host platform.
 - `make test` runs `go test ./cmd/osctrld/ -v`; CI additionally uses `-race` and a coverage summary.
-- GoReleaser builds `linux/darwin/windows × amd64/arm64` with `CGO_ENABLED=0` and produces binary archives plus `apk`/`deb`/`rpm` packages. Homebrew and Chocolatey publishing is configured in `.goreleaser.yml` but currently skipped by the release workflow (`--skip=homebrew,chocolatey`); CI snapshots additionally skip `publish` and `nfpm`.
+- GoReleaser builds `linux/darwin/windows × amd64/arm64` with `CGO_ENABLED=0` and produces binary archives plus `apk`/`deb`/`rpm`/Arch Linux packages. Homebrew and Chocolatey publishing is configured in `.goreleaser.yml` but currently skipped by the release workflow (`--skip=homebrew,chocolatey`); CI snapshots additionally skip `publish`, and do build the packages.
 - macOS has no package. The documented deployment installs the binary and configuration as `root:wheel` into `/Library/osctrld` (binary `0755`, configuration `0600`) and the plist in [`service/darwin/`](./service/darwin/) points there. The Homebrew formula only installs the binary into the Homebrew prefix, which on Intel Macs belongs to the Homebrew user, so launchd must run a root-owned copy, never the formula's binary.
-- Linux packages install the systemd unit to `/lib/systemd/system/osctrld.service` and the sample config to `/etc/osctrld/osctrld.yaml` as `config|noreplace`. They do not start the service.
-- `.github/workflows/ci-develop.yml` and `ci-main.yml` are identical except for their branch trigger; `release.yml` runs on `v*` tags from a `windows-latest` runner.
+- Linux packages install the systemd unit to `/lib/systemd/system/osctrld.service` (`/usr/lib/systemd/system` on Arch Linux) and the sample config to `/etc/osctrld/osctrld.yaml` as `config|noreplace`. They do not start the service.
+- `.github/workflows/ci-develop.yml` and `ci-main.yml` are identical except for their branch trigger; `release.yml` runs on `v*` tags on `ubuntu-latest`, installs the packages in containers before publishing, and refuses a tag that is not on `main`.
 
 ## Known Constraints
 
 These are current, verified properties of the code. Treat them as context before changing the surrounding logic.
 
 - **A configuration file overrides flags and environment variables.** `loadConfiguration` replaces the whole `appConfig` struct, so `--config` plus `--verbose` silently drops `--verbose` unless the file sets it.
-- **No HTTP timeouts.** An unresponsive osctrl server blocks a one-shot command or a daemon sync cycle indefinitely.
+- **One HTTP timeout for almost everything.** `httpTimeout` is 10 minutes because the same client downloads osquery packages, so an unresponsive osctrl server can hold a one-shot command, or each request of a sync cycle, for that long. Only status reports have a shorter one (15 seconds).
 - **The environment must be a UUID.** osctrl's osctrld endpoints look the environment up by UUID and answer a bare `HTTP 400` to a name, so `validateConfiguration` rejects anything that is not a UUID.
-- **osctrl does not serve the extensions endpoint yet.** `POST /{env}/osctrld-extensions` returns `404`, which `retrieveExtensionManifest` treats as an empty manifest so the daemon does not log a failure every cycle. Extension deployment starts working with no client change once osctrl serves it.
-- **Extensions are unverified.** The manifest is trusted, downloads follow whatever URL it supplies, and binaries are written executable with no checksum or signature check. The osctrl server and its TLS certificate are the only controls.
+- **An osctrl without extensions support is not an error.** `retrieveExtensionManifest` treats a `404` from `osctrld-extensions` as an empty manifest so the daemon does not log a failure every cycle.
+- **Extensions are only as trustworthy as osctrl.** Each binary must match the SHA-256 and size in the manifest, but both come from the same osctrl server and there is no signature check, so that server and its TLS certificate remain the root of trust.
 - **The spinner is suppressed in most real deployments.** It renders only when stderr is a terminal, `--verbose` is off, `logFormat` is text, and the command is not `service`, so daemon, piped and CI output is unchanged.
 - **Version comparison only understands numeric components.** `osqueryVersionCompare` pads the shorter version with zeros and compares component by component, but a non-numeric component (a pre-release suffix such as `5.12.1-rc1`) returns the `-1` error sentinel, which `verify` reports as an unknown osquery version.
 - **`extensionsDir` has no flag or environment variable.** It can only be set through a configuration file, or defaulted from the osquery path.
 - **`genURLs` takes an unused `insecure` parameter.** Insecure mode is read from `appConfig` at request time.
 - **Configuration lives in package-level globals** (`appConfig`, `osctrlURLs`, `configFile`, `flags`). Tests mutate and restore them; there is no per-invocation context.
-- **The `service` daemon cannot restart osquery on Windows.** `install` and `uninstall` manage the Windows service through the service manager, but `osqueryRestartCommand` has no Windows case, so `restartOsquery` — which the daemon loop calls after syncing — still returns an error. Daemon mode on Windows syncs files but leaves osquery running the old configuration.
-- **`install` refuses without a package digest.** osctrl does not serve `osquery_sha256` yet, so a plain `osctrld install` fails until the operator passes `--osquery-sha256` or `--allow-unverified`. Adding the field server-side turns verification on fleet-wide with no client change.
+- **`install` refuses without a package digest.** The digest comes from `osquery_sha256` in osctrl's verify answer, else from `--osquery-sha256`; without either, `install` fails unless `--allow-unverified` is given. osctrl serves a single digest, which fits one package format and architecture, so mixed fleets leave it unset there and configure it on the node.
 - **`install` does not reproduce the Windows ACL hardening of the daemon folder.** The quick-add PowerShell rewrites ACLs on the `osqueryd` folder; the MSI already sets those permissions and osctrld writes only configuration files, never the daemon binary. It does restrict the secret file to SYSTEM and Administrators (see Windows ACL classes), which the quick-add script does not.
 - **Writes replace files, they do not rewrite them.** The rename gives a replaced file a new inode and, on Windows, the directory's inherited ACL (the secret aside). It fails where the target is held open without delete sharing, which osqueryd does not do for its flagfile, secret or certificate.
 - **`install` overwrites unconditionally.** Unlike `flags` and `cert`, it does not honor `--force`, because re-running an enrollment is expected to replace what is there. The quick-add script behaves the same way.
