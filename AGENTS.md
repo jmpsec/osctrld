@@ -44,7 +44,7 @@ Reproduce CI locally before opening a pull request:
 go test ./cmd/osctrld/ -race -coverprofile=coverage.out -v && go tool cover -func=coverage.out && golangci-lint run ./...
 ```
 
-CI pins `golangci-lint` v2.14.0 and Go `>=1.27.2`. The lint configuration in [`.golangci.yml`](./.golangci.yml) enables `govet`, `errcheck` (including type assertions), `staticcheck`, `unused`, and `ineffassign`.
+CI pins `golangci-lint` v2.14.0 and Go `>=1.27.5`. The lint configuration in [`.golangci.yml`](./.golangci.yml) enables `govet`, `errcheck` (including type assertions), `staticcheck`, `unused`, and `ineffassign`.
 
 To exercise the binary by hand without touching a real endpoint:
 
