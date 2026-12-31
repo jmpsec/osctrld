@@ -20,21 +20,25 @@
 
 ## 👀 What is osctrld?
 
-**osctrld** is the daemon component for [osctrl](https://osctrl.net). It keeps osquery clients aligned with their osctrl environment by managing flags, enrollment secrets, server certificates, extensions, and local osquery restarts.
+**osctrld** is the daemon component for [osctrl](https://osctrl.net). It keeps osquery clients aligned with their osctrl environment by managing flags, enrollment secrets, server certificates, extensions, osquery versions, and local osquery restarts.
 
 It is designed to run close to osquery as a small operational companion: it can perform one-shot enrollment and verification tasks, or run continuously as a daemon that periodically syncs configuration from osctrl.
 
 **osctrld can:**
 
-- ✨ Enroll and remove nodes using osctrl-provided scripts.
+- ✨ Install osquery and enroll a node natively, or print the osctrl-provided enroll and remove scripts.
 - 📥 Retrieve osquery flags and TLS certificates from osctrl.
 - 🔎 Verify local flags, certificates, and secrets against the server.
 - ⚡ Run as a daemon with a configurable sync interval and jitter.
-- 🔁 Restart osquery when managed files or extensions change.
-- 🧩 Deploy osquery extensions from osctrl extension lists, when the osctrl server serves them.
+- 🔁 Restart osquery when managed files or extensions change, check that it stays up, and roll back if it does not.
+- 🧩 Deploy osquery extensions assigned in osctrl, verified by size and SHA-256.
+- ⬆️ Upgrade osquery to the version set in osctrl.
+- 💓 Report osquery health and rollbacks to osctrl.
 - ⚙️ Use YAML or JSON configuration files, CLI flags, or environment variables.
 - 📋 Emit human-readable or JSON structured logs.
 - 🖥️ Run on Linux, macOS, and Windows.
+
+Extensions, status reports and osquery upgrades need osctrl v0.6.1 or later. Flags and certificates still sync with an older server.
 
 > **⚠️ Warning**
 >
@@ -44,7 +48,7 @@ It is designed to run close to osquery as a small operational companion: it can 
 
 osquery is powerful, but keeping endpoint configuration current across many systems can become repetitive and error-prone. osctrld provides a narrow, auditable daemon that lets osctrl manage the local osquery client state without embedding that logic in deployment scripts.
 
-The goal is to keep endpoint-side lifecycle work predictable: retrieve the desired state from osctrl, write it to the expected local paths, detect changes, and restart osquery only when needed.
+The goal is to keep endpoint-side lifecycle work predictable: retrieve the desired state from osctrl, write it to the expected local paths, detect changes, restart osquery only when needed, and undo a change that keeps osquery from running.
 
 ## 📚 Documentation
 
@@ -55,6 +59,7 @@ For this repository, the most useful starting points are:
 - [service/osctrld-sample.yaml](service/osctrld-sample.yaml) for a YAML configuration example.
 - [service/linux/systemd.service](service/linux/systemd.service) for Linux service deployment.
 - [service/darwin/net.osctrl.daemon.plist](service/darwin/net.osctrl.daemon.plist) for macOS launchd deployment.
+- [ARCHITECTURE.md](ARCHITECTURE.md) for the configuration pipeline, the server contract, and known constraints.
 - [SECURITY.md](SECURITY.md) for vulnerability reporting and operator security guidance.
 
 ## 🗂️ Project Structure
@@ -67,9 +72,12 @@ For this repository, the most useful starting points are:
 │   ├── linux/                    # Linux systemd service definition
 │   └── osctrld-sample.yaml       # Sample YAML configuration
 ├── tests/                        # Test configuration fixtures
+├── .github/packages/             # Package repository publishing scripts
 ├── .github/workflows/            # CI and release automation
 ├── .goreleaser.yml               # Multi-platform release configuration
 ├── Makefile                      # Local build, test, and release helpers
+├── AGENTS.md                     # Contributor and coding agent guidelines
+├── ARCHITECTURE.md               # Design, server contract, and known constraints
 └── SECURITY.md                   # Security policy
 ```
 
@@ -78,13 +86,14 @@ For this repository, the most useful starting points are:
 osctrld is a Go CLI built around a small set of commands:
 
 - `enroll` and `remove` retrieve osctrl-provided lifecycle scripts and print them to stdout for the operator to review and run.
+- `install` and `uninstall` enroll and remove the node natively, without a script (see [Native enrollment](#native-enrollment)).
 - `flags` and `cert` fetch managed osquery files and write them locally.
 - `verify` checks whether local osquery configuration matches osctrl, and exits non-zero if any check fails.
 - `service` runs the daemon loop and repeatedly syncs managed state.
 - `check-config` validates a configuration file and exits.
 - `default-config` prints a generated YAML configuration template.
 
-The daemon mode performs a sync cycle on a configurable interval. During each cycle, osctrld retrieves flags, certificates, and extension lists from osctrl, writes changed content to disk, and restarts osquery through the operating system service manager when a managed artifact changes.
+The daemon mode performs a sync cycle on a configurable interval. During each cycle, osctrld retrieves flags, certificates, and extension lists from osctrl, writes changed content to disk, and restarts osquery through the operating system service manager when a managed artifact changes. It then checks that osquery stays up, rolls back flags or extensions that broke it, upgrades osquery when osctrl asks for it, and reports the outcome. See [ARCHITECTURE.md](ARCHITECTURE.md) for the details.
 
 Configuration comes from CLI flags, environment variables, or the `osctrld` section of a YAML or JSON file. YAML is the default format for new deployments. **Precedence:** when a configuration file is used (`--config` or `OSCTRL_CONFIG`), it replaces the entire effective configuration. Every other flag and environment variable is ignored, including for fields the file does not set, which take their defaults. osctrld logs one warning naming the ignored flags and environment variables (never their values). Without a configuration file, flags take precedence over environment variables. Runtime defaults are applied before commands run, and wrapped commands validate the effective configuration before doing work.
 
@@ -92,7 +101,7 @@ Configuration comes from CLI flags, environment variables, or the `osctrld` sect
 
 ### 🚀 Pre-built binaries
 
-Download the latest release from the [Releases](https://github.com/jmpsec/osctrld/releases) page.
+Download the latest release for Linux, macOS or Windows, on amd64 or arm64, from the [Releases](https://github.com/jmpsec/osctrld/releases) page. Each release includes an `osctrld_<version>_checksums.txt` file with the SHA-256 of every other file.
 
 ### 📦 Linux packages
 
@@ -116,7 +125,16 @@ sudo dnf install osctrld
 
 Arch Linux: see [packages.osctrl.net/osctrld/arch](https://packages.osctrl.net/osctrld/arch/) for the key fingerprint and `pacman.conf` entry.
 
+The packages do not start the service. Set the osctrl URL, environment and secret in `/etc/osctrld/osctrld.yaml`, then:
+
+```shell
+sudo osctrld check-config --config /etc/osctrld/osctrld.yaml
+sudo systemctl enable --now osctrld
+```
+
 ### 🛠️ Build from source
+
+With Go 1.27.5 or later:
 
 ```shell
 go build -o osctrld ./cmd/osctrld/
@@ -166,7 +184,7 @@ osctrld:
 
 JSON configuration files are also supported. Use a `.json` extension and osctrld will detect the format automatically.
 
-`check-config`, `service`, `enroll`, `remove`, `flags`, `cert`, and `verify` all validate the effective configuration before running.
+Every command except `default-config` validates the effective configuration before running.
 
 | Field | Description | Default |
 | --- | --- | --- |
@@ -174,8 +192,8 @@ JSON configuration files are also supported. Use a `.json` extension and osctrld
 | `osquerySecretFile` | Local path where the osquery enrollment secret file is written or verified | OS-dependent |
 | `osqueryFlagFile` | Path to the osquery flags file | OS-dependent |
 | `osqueryCertFile` | Path to the osquery TLS certificate file | OS-dependent |
-| `enrollScript` | Path to the enroll script | OS-dependent |
-| `removeScript` | Path to the remove script | OS-dependent |
+| `enrollScript` | Path to the enroll script. Reserved: no command uses it yet | OS-dependent |
+| `removeScript` | Path to the remove script. Reserved: no command uses it yet | OS-dependent |
 | `osquery` | Path to the osquery installation directory | OS-dependent |
 | `environment` | UUID of the osctrl environment. osctrl rejects environment names on the osctrld endpoints | Required |
 | `baseurl` | Base URL of the osctrl server | Required |
@@ -210,16 +228,17 @@ NAME:
    osctrld - Daemon for osctrl, the fast and efficient osquery management
 
 COMMANDS:
-   enroll        Enroll a new node in osctrl, using new secret and flag files
-   remove        Remove enrolled node from osctrl, clearing secret and flag files
-   verify        Verify flags, cert and secret for an enrolled node in osctrl
-   flags         Retrieve flags for osquery from osctrl and write them locally
-   cert          Retrieve server certificate for osquery from osctrl and write it locally
-   service       Run as a daemon, periodically syncing flags and certificate
-   install       Enroll this node natively: install osquery if needed, write secret, flags and certificate, and start the service
-   uninstall     Remove this node from osctrl natively: stop the service and delete secret, flags and certificate. osquery itself is left installed
-   check-config  Validate configuration and exit
-   default-config  Print a default YAML configuration
+   enroll                                     Enroll a new node in osctrl, using new secret and flag files
+   remove                                     Remove enrolled node from osctrl, clearing secret and flag files
+   verify                                     Verify flags, cert and secret for an enrolled node in osctrl
+   flags                                      Retrieve flags for osquery from osctrl and write them locally
+   cert                                       Retrieve server certificate for osquery from osctrl and write it locally
+   service                                    Run as a daemon, periodically syncing flags and certificate
+   install                                    Enroll this node natively: install osquery if needed, write secret, flags and certificate, and start the service
+   uninstall                                  Remove this node from osctrl natively: stop the service and delete secret, flags and certificate. osquery itself is left installed
+   check-config, config-check, verify-config  Validate configuration and exit
+   default-config                             Print a default YAML configuration
+   help, h                                    Shows a list of commands or help for one command
 ```
 
 Validate configuration before launching:
@@ -234,20 +253,26 @@ Generate a fresh config template:
 osctrld default-config
 ```
 
-Retrieve flags and certificates:
+Retrieve flags and certificates. An existing file with different content is only replaced with `force: true` in the configuration file, or `--force` without one:
 
 ```shell
 osctrld flags --config /etc/osctrld/osctrld.yaml
 osctrld cert --config /etc/osctrld/osctrld.yaml
 ```
 
-Enroll a node:
+Install osquery if needed and enroll the node (see [Native enrollment](#native-enrollment)):
+
+```shell
+sudo osctrld install --config /etc/osctrld/osctrld.yaml
+```
+
+Or print the osctrl enroll script, to review and run it yourself. osctrld does not run it:
 
 ```shell
 osctrld enroll --config /etc/osctrld/osctrld.yaml
 ```
 
-Verify a node:
+Verify a node. It exits non-zero if any check fails:
 
 ```shell
 osctrld verify --config /etc/osctrld/osctrld.yaml
@@ -263,9 +288,11 @@ In daemon mode, osctrld will:
 
 1. Sync flags, certificates, and extensions from osctrl every `interval` minutes with jitter
    (set it in the configuration file: with `--config`, a `--interval` flag is ignored).
-2. Detect whether managed content changed on disk.
-3. Restart osquery through the OS service manager when changes are detected.
-4. Shut down gracefully on `SIGINT` or `SIGTERM`.
+2. Restart osquery through the OS service manager when managed content changed.
+3. Check that osquery stays up after new flags or extensions, and roll them back if it does not.
+4. Upgrade osquery when osctrl sets a newer version and nothing else changed in that sync.
+5. Report osquery health and the last rollback or upgrade to osctrl.
+6. Shut down gracefully on `SIGINT` or `SIGTERM`.
 
 Flag requests carry the host UUID (read with `osqueryd -S`), so osctrl can serve a
 per-node flagfile, plus the outcome of the last flags change. osquery exits on an
@@ -515,18 +542,21 @@ sudo --preserve-env=OSCTRL_SECRET osctrld --environment <environment-uuid> \
 
 ### 🐧 Linux systemd
 
-```shell
-cp osctrld /usr/bin/osctrld
-cp service/linux/systemd.service /etc/systemd/system/osctrld.service
-mkdir -p /etc/osctrld
-install -m 0600 service/osctrld-sample.yaml /etc/osctrld/osctrld.yaml
+The [Linux packages](#-linux-packages) already include the binary, the unit and the configuration. To install by hand instead:
 
-systemctl daemon-reload
-systemctl enable osctrld
-systemctl start osctrld
+```shell
+sudo install -m 0755 osctrld /usr/bin/osctrld
+sudo install -m 0644 service/linux/systemd.service /etc/systemd/system/osctrld.service
+sudo mkdir -p /etc/osctrld
+sudo install -m 0600 service/osctrld-sample.yaml /etc/osctrld/osctrld.yaml
 ```
 
-Edit `/etc/osctrld/osctrld.yaml` with the correct osctrl URL, environment and secret (and the osquery paths, only if they differ from the OS defaults) before starting the service in production. The deb, rpm, Arch Linux and apk packages install the binary, unit and configuration to these same paths.
+Edit `/etc/osctrld/osctrld.yaml` with the correct osctrl URL, environment and secret (and the osquery paths, only if they differ from the OS defaults) before starting the service:
+
+```shell
+sudo systemctl daemon-reload
+sudo systemctl enable --now osctrld
+```
 
 The service runs as root: it writes the osquery flagfile, certificate and extensions, and restarts osqueryd when they change. Keep the configuration file `0600`, since it holds the osctrl secret.
 
@@ -534,10 +564,9 @@ The service runs as root: it writes the osquery flagfile, certificate and extens
 
 launchd runs osctrld as root, so the binary, the configuration and the directory holding
 them must be owned by root and writable by nobody else. Do not run the daemon from
-`/usr/local` or from a Homebrew prefix: on Intel Macs with Homebrew, `/usr/local/bin` and
-`/usr/local/etc` belong to the Homebrew user, and the Homebrew formula installs into a
-Cellar that user owns, so that user could replace the binary or the configuration and get
-root on the next start. Install a root-owned copy in `/Library/osctrld` instead:
+`/usr/local`: on Intel Macs with Homebrew, `/usr/local/bin` and `/usr/local/etc` belong to
+the Homebrew user, who could replace the binary or the configuration and get root on the
+next start. Install a root-owned copy in `/Library/osctrld` instead:
 
 ```shell
 sudo install -d -o root -g wheel -m 0755 /Library/osctrld
@@ -548,15 +577,19 @@ sudo install -o root -g wheel -m 0644 service/darwin/net.osctrl.daemon.plist /Li
 sudo launchctl load /Library/LaunchDaemons/net.osctrl.daemon.plist
 ```
 
-If osctrld came from Homebrew, copy its binary the same way instead of pointing launchd at
-it: `sudo install -o root -g wheel -m 0755 "$(brew --prefix)/bin/osctrld" /Library/osctrld/osctrld`.
-Repeat the copy after `brew upgrade osctrld`; the service keeps running the copy until then.
-
 The plist runs `/Library/osctrld/osctrld` with `/Library/osctrld/osctrld.yaml` and logs to
 `/var/log/osctrld.log`. Update the configuration file for your environment with
 `sudo` before loading the daemon. An existing install under `/usr/local` can be moved with
 the commands above, then `sudo launchctl unload` and `load` of the updated plist; also run
 `sudo chown root:wheel` on any path you keep.
+
+### 🪟 Windows
+
+All commands support Windows, including `install` and the `service` loop. Writing the
+osquery files and controlling the `osqueryd` service need an Administrator or SYSTEM
+account. There is no installer, and osctrld cannot run as a Windows service by itself: it
+does not talk to the service manager, so `osctrld service` has to be started by something
+else, such as a scheduled task or a service wrapper.
 
 ### 🔒 Hardening
 
@@ -575,7 +608,7 @@ and by the upgrade restore, including on hosts installed before. To check a host
 
 ## 💻 Development
 
-Install Go, then run the test suite:
+Install Go 1.27.5 or later, then run the test suite:
 
 ```shell
 go test ./cmd/osctrld/ -v
@@ -603,19 +636,20 @@ Run the same checks used by CI before opening a pull request:
 ```shell
 go test ./cmd/osctrld/ -race -coverprofile=coverage.out -v
 go tool cover -func=coverage.out
+golangci-lint run ./...
 ```
 
 ## 🎛️ Global Options
 
 ```text
---configuration FILE, -c FILE     Configuration file for osctrld
+--configuration FILE, -c FILE     Configuration file for osctrld (also --config, --conf)
 --secret value, -s value          osctrl enrollment secret
---environment value, -e value     UUID of the osctrl environment
+--environment value, -e value     UUID of the osctrl environment (also --env)
 --secret-file FILE, -S FILE       Local osquery enrollment secret file
 --flagfile FILE, -F FILE          Local osquery flags file
 --certificate FILE, -C FILE       Local osquery TLS certificate file
 --osctrl-url value, -U value      Base URL for the osctrl server
---osquery-path FILE, -o FILE      Path to osquery installation
+--osquery-path FILE, -o FILE      Path to osquery installation (also --osquery)
 --insecure, -i                    Ignore TLS warnings
 --verbose, -V                     Enable debug logging
 --force, -f                       Overwrite existing managed files
@@ -624,9 +658,11 @@ go tool cover -func=coverage.out
 --osquery-sha256 value, -H value  Expected SHA-256 of the osquery package
 --osquery-package value, -P value Override the osquery package URL
 --allow-unverified                Install osquery without verifying the package
+--version, -v                     Print version information
+--help, -h                        Show help
 ```
 
-All flags can also be set through environment variables, including `OSCTRL_CONFIG`, `OSCTRL_SECRET`, `OSCTRL_ENV`, `OSQUERY_SECRET`, `OSQUERY_FLAGFILE`, `OSQUERY_CERTIFICATE`, `OSCTRL_URL`, `OSQUERY_PATH`, `OSCTRL_INSECURE`, `OSCTRL_VERBOSE`, `OSCTRL_FORCE`, `OSCTRL_LOG_FORMAT`, `OSCTRL_INTERVAL`, `OSQUERY_SHA256`, `OSQUERY_PACKAGE`, and `OSCTRL_ALLOW_UNVERIFIED`.
+All flags except `--version` and `--help` can also be set through environment variables, including `OSCTRL_CONFIG`, `OSCTRL_SECRET`, `OSCTRL_ENV`, `OSQUERY_SECRET`, `OSQUERY_FLAGFILE`, `OSQUERY_CERTIFICATE`, `OSCTRL_URL`, `OSQUERY_PATH`, `OSCTRL_INSECURE`, `OSCTRL_VERBOSE`, `OSCTRL_FORCE`, `OSCTRL_LOG_FORMAT`, `OSCTRL_INTERVAL`, `OSQUERY_SHA256`, `OSQUERY_PACKAGE`, and `OSCTRL_ALLOW_UNVERIFIED`.
 
 Note that `OSQUERY_SECRET` is the *path* of the osquery secret file (`--secret-file`), not
 the secret; the osctrl enrollment secret is `OSCTRL_SECRET`. Prefer `OSCTRL_SECRET` or a
